@@ -3,7 +3,6 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-<meta name="theme-color" content="#0f172a" />
 <title>WallGuide M1</title>
 <style>
   :root {
@@ -49,13 +48,6 @@
   .dot.warn { background: var(--warn); }
   .dot.bad { background: var(--bad); }
 
-  #guidance-banner {
-    position: absolute; top: calc(54px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
-    padding: 8px 18px; border-radius: 12px;
-    background: var(--panel); border: 1px solid var(--border);
-    font-size: 18px; font-weight: 700; text-align: center;
-    z-index: 10; pointer-events: none; display: none; min-width: 220px;
-  }
   #controls {
     position: absolute; bottom: 0; left: 0; right: 0;
     padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
@@ -80,17 +72,12 @@
   button.danger { background: #7f1d1d; border-color: #ef4444; }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   #hint { font-size: 12px; color: #e2e8f0; text-align: center; line-height: 1.3; }
-  #flash {
-    position: absolute; inset: 0; background: rgba(34,197,94,0.35);
-    pointer-events: none; opacity: 0; transition: opacity 0.15s ease; z-index: 9;
-  }
 </style>
 </head>
 <body>
 <div id="stage">
   <video id="video" playsinline muted autoplay></video>
   <canvas id="overlay"></canvas>
-  <div id="flash"></div>
 
   <div id="hud-top">
     <div class="badge" id="mode-badge">Mode: Setup</div>
@@ -100,127 +87,214 @@
     </div>
   </div>
 
-  <div id="guidance-banner">Ready</div>
-
   <div id="controls">
-    <div id="hint">Ready — tap Start Camera.</div>
+    <div id="hint">Loading JS...</div>
 
     <div class="row">
-      <label class="field">Tape W (mm) <input type="number" id="refW" value="500" min="50" step="10" /></label>
-      <label class="field">Tape H (mm) <input type="number" id="refH" value="500" min="50" step="10" /></label>
-      <label class="field">Tol (mm) <input type="number" id="tolMm" value="5" min="1" max="50" step="1" /></label>
+      <label class="field">Tape W (mm) <input type="number" id="refW" value="500" /></label>
+      <label class="field">Tape H (mm) <input type="number" id="refH" value="500" /></label>
     </div>
 
     <div class="row">
       <button id="btnStart" class="primary">Start Camera</button>
       <button id="btnCal" disabled>Calibrate (0/4)</button>
-      <button id="btnGuide" disabled>Guide Finger</button>
-    </div>
-
-    <div class="row">
       <button id="btnSetTarget" disabled>Tap Target</button>
-      <button id="btnVoice">Voice: ON</button>
       <button id="btnReset" class="danger">Reset</button>
     </div>
   </div>
 </div>
 
 <script>
-(function () {
-  const video = document.getElementById("video");
-  const canvas = document.getElementById("overlay");
-  const ctx = canvas.getContext("2d");
-  const flash = document.getElementById("flash");
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+const modeBadge = document.getElementById("mode-badge");
+const accDot = document.getElementById("acc-dot");
+const accText = document.getElementById("acc-text");
+const hintEl = document.getElementById("hint");
+const btnStart = document.getElementById("btnStart");
+const btnCal = document.getElementById("btnCal");
+const btnSetTarget = document.getElementById("btnSetTarget");
+const btnReset = document.getElementById("btnReset");
+const refWInput = document.getElementById("refW");
+const refHInput = document.getElementById("refH");
 
-  const modeBadge = document.getElementById("mode-badge");
-  const accDot = document.getElementById("acc-dot");
-  const accText = document.getElementById("acc-text");
-  const guidanceBanner = document.getElementById("guidance-banner");
-  const hintEl = document.getElementById("hint");
+hintEl.textContent = "JS OK — tap Start Camera.";
 
-  const btnStart = document.getElementById("btnStart");
-  const btnCal = document.getElementById("btnCal");
-  const btnGuide = document.getElementById("btnGuide");
-  const btnSetTarget = document.getElementById("btnSetTarget");
-  const btnVoice = document.getElementById("btnVoice");
-  const btnReset = document.getElementById("btnReset");
+let mode = "idle";
+let cornerPts = [];
+let H_imgToWall = null;
+let H_wallToImg = null;
+let targetWall = null;
 
-  const refWInput = document.getElementById("refW");
-  const refHInput = document.getElementById("refH");
-  const tolInput = document.getElementById("tolMm");
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
 
-  window.addEventListener("error", function (e) {
-    hintEl.textContent = "Error: " + e.message;
-  });
-
-  let stream = null;
-  let handLandmarker = null;
-  let lastVideoTime = -1;
-  let mode = "idle";
-  let cornerPts = [];
-  let H_imgToWall = null;
-  let H_wallToImg = null;
-  let targetWall = null;
-  let voiceEnabled = true;
-  let lastSpeakTime = 0;
-  let lastSpokenMsg = "";
-
-  function solveLinearSystem(A, b) {
-    const n = b.length;
-    const M = A.map((row, i) => row.concat([b[i]]));
-    for (let i = 0; i < n; i++) {
-      let maxRow = i;
-      for (let k = i + 1; k < n; k++) {
-        if (Math.abs(M[k][i]) > Math.abs(M[maxRow][i])) maxRow = k;
-      }
-      const tmp = M[i]; M[i] = M[maxRow]; M[maxRow] = tmp;
-      const pivot = M[i][i];
-      if (Math.abs(pivot) < 1e-12) return null;
-      for (let j = i; j <= n; j++) M[i][j] /= pivot;
-      for (let k = 0; k < n; k++) {
-        if (k === i) continue;
-        const factor = M[k][i];
-        for (let j = i; j <= n; j++) M[k][j] -= factor * M[i][j];
-      }
+function solveLinearSystem(A, b) {
+  const n = b.length;
+  const M = A.map((row, i) => row.concat([b[i]]));
+  for (let i = 0; i < n; i++) {
+    let maxRow = i;
+    for (let k = i + 1; k < n; k++) {
+      if (Math.abs(M[k][i]) > Math.abs(M[maxRow][i])) maxRow = k;
     }
-    return M.map(row => row[n]);
-  }
-
-  function computeHomography(srcPts, dstPts) {
-    const A = [];
-    const b = [];
-    for (let i = 0; i < 4; i++) {
-      const sx = srcPts[i].x, sy = srcPts[i].y;
-      const dx = dstPts[i].x, dy = dstPts[i].y;
-      A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]);
-      b.push(dx);
-      A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]);
-      b.push(dy);
+    const tmp = M[i]; M[i] = M[maxRow]; M[maxRow] = tmp;
+    const pivot = M[i][i];
+    if (Math.abs(pivot) < 1e-12) return null;
+    for (let j = i; j <= n; j++) M[i][j] /= pivot;
+    for (let k = 0; k < n; k++) {
+      if (k === i) continue;
+      const factor = M[k][i];
+      for (let j = i; j <= n; j++) M[k][j] -= factor * M[i][j];
     }
-    const h = solveLinearSystem(A, b);
-    if (!h) return null;
-    return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
   }
+  return M.map(row => row[n]);
+}
 
-  function applyH(H, p) {
-    const denom = H[6] * p.x + H[7] * p.y + H[8];
-    return {
-      x: (H[0] * p.x + H[1] * p.y + H[2]) / denom,
-      y: (H[3] * p.x + H[4] * p.y + H[5]) / denom
-    };
+function computeHomography(srcPts, dstPts) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const sx = srcPts[i].x, sy = srcPts[i].y;
+    const dx = dstPts[i].x, dy = dstPts[i].y;
+    A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]);
+    b.push(dx);
+    A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]);
+    b.push(dy);
   }
+  const h = solveLinearSystem(A, b);
+  return h ? [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1] : null;
+}
 
-  function updateCalibration() {
-    if (cornerPts.length !== 4) return;
-    const W = Number(refWInput.value) || 500;
-    const H = Number(refHInput.value) || 500;
-    const wallPts = [
-      { x: 0, y: 0 },
-      { x: W, y: 0 },
-      { x: W, y: H },
-      { x: 0, y: H }
-    ];
-    H_imgToWall = computeHomography(cornerPts, wallPts);
-    H_wallToImg = computeHomography(wallPts, cornerPts);
+function applyH(H, p) {
+  const d = H[6] * p.x + H[7] * p.y + H[8];
+  return { x: (H[0] * p.x + H[1] * p.y + H[2]) / d, y: (H[3] * p.x + H[4] * p.y + H[5]) / d };
+}
 
-    if (!H_imgToWall || !H_wallToImg
+function updateCalibration() {
+  const W = Number(refWInput.value) || 500;
+  const H = Number(refHInput.value) || 500;
+  const wallPts = [{x:0,y:0},{x:W,y:0},{x:W,y:H},{x:0,y:H}];
+  H_imgToWall = computeHomography(cornerPts, wallPts);
+  H_wallToImg = computeHomography(wallPts, cornerPts);
+  if (!H_imgToWall || !H_wallToImg) {
+    hintEl.textContent = "Bad corners — tap TL, TR, BR, BL clockwise.";
+    return;
+  }
+  if (!targetWall) targetWall = { x: W / 2, y: H / 2 };
+
+  const pA = applyH(H_wallToImg, { x: W / 2, y: H / 2 });
+  const pB = applyH(H_wallToImg, { x: W / 2 + 10, y: H / 2 });
+  const pC = applyH(H_wallToImg, { x: W / 2, y: H / 2 + 10 });
+  const px = Math.min(Math.hypot(pB.x - pA.x, pB.y - pA.y), Math.hypot(pC.x - pA.x, pC.y - pA.y)) / 10;
+  const mmPerPx = 1 / px;
+  const estErr = Math.max(1.5, mmPerPx * 2.2);
+
+  accText.textContent = mmPerPx.toFixed(2) + " mm/px • ±" + estErr.toFixed(1) + " mm";
+  accDot.className = "dot " + (estErr <= 3.5 ? "ok" : estErr <= 6.5 ? "warn" : "bad");
+  btnSetTarget.disabled = false;
+  setMode("set_target");
+}
+
+function setMode(m) {
+  mode = m;
+  btnCal.classList.toggle("active", mode === "calibrate");
+  btnSetTarget.classList.toggle("active", mode === "set_target");
+  if (mode === "calibrate") {
+    modeBadge.textContent = "Mode: Calibrate";
+    hintEl.textContent = "Tap tape corner #" + (cornerPts.length + 1) + " (TL → TR → BR → BL).";
+  } else if (mode === "set_target") {
+    modeBadge.textContent = "Mode: Target";
+    hintEl.textContent = "Tap anywhere on the wall to move the crosshair.";
+  }
+}
+
+canvas.addEventListener("pointerdown", function (e) {
+  const rect = canvas.getBoundingClientRect();
+  const pt = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  if (mode === "calibrate" && cornerPts.length < 4) {
+    cornerPts.push(pt);
+    btnCal.textContent = "Calibrate (" + cornerPts.length + "/4)";
+    if (cornerPts.length === 4) updateCalibration();
+    else hintEl.textContent = "Tap tape corner #" + (cornerPts.length + 1) + " (TL → TR → BR → BL).";
+  } else if (mode === "set_target" && H_imgToWall) {
+    targetWall = applyH(H_imgToWall, pt);
+    hintEl.textContent = "Target: (" + Math.round(targetWall.x) + ", " + Math.round(targetWall.y) + ") mm";
+  }
+});
+
+btnStart.addEventListener("click", async function () {
+  hintEl.textContent = "Opening camera...";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    btnStart.disabled = true;
+    btnStart.textContent = "Camera On";
+    btnCal.disabled = false;
+    setMode("calibrate");
+    requestAnimationFrame(draw);
+  } catch (err) {
+    hintEl.textContent = "Camera Error: " + err.message;
+  }
+});
+
+btnCal.addEventListener("click", function () {
+  cornerPts = []; H_imgToWall = null; H_wallToImg = null;
+  btnCal.textContent = "Calibrate (0/4)";
+  btnSetTarget.disabled = true;
+  accText.textContent = "Uncalibrated";
+  accDot.className = "dot";
+  setMode("calibrate");
+});
+
+btnSetTarget.addEventListener("click", function () { setMode("set_target"); });
+
+btnReset.addEventListener("click", function () {
+  cornerPts = []; H_imgToWall = null; H_wallToImg = null; targetWall = null;
+  btnCal.textContent = "Calibrate (0/4)";
+  btnSetTarget.disabled = true;
+  accText.textContent = "Uncalibrated";
+  accDot.className = "dot";
+  setMode("calibrate");
+});
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (cornerPts.length > 0) {
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    cornerPts.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+    if (cornerPts.length === 4) ctx.closePath();
+    ctx.stroke();
+    const labels = ["TL", "TR", "BR", "BL"];
+    cornerPts.forEach((p, i) => {
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(labels[i], p.x + 10, p.y - 8);
+    });
+  }
+  if (targetWall && H_wallToImg) {
+    const t = applyH(H_wallToImg, targetWall);
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 16, 0, Math.PI * 2);
+    ctx.moveTo(t.x - 24, t.y); ctx.lineTo(t.x + 24, t.y);
+    ctx.moveTo(t.x, t.y - 24); ctx.lineTo(t.x, t.y + 24);
+    ctx.stroke();
+    ctx.fillStyle = "#fde047";
+    ctx.font = "bold 12px sans-serif";
+    ctx.fillText("(" + Math.round(targetWall.x) + ", " + Math.round(targetWall.y) + ") mm", t.x + 18, t.y - 18);
+  }
+  requestAnimationFrame(draw);
+}
+</script>
+</body>
+</html>
