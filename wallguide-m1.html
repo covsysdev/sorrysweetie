@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="theme-color" content="#0f172a" />
+<title>WallGuide M1 — Homography & Finger Guidance</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: rgba(15, 23, 42, 0.88);
+    --border: rgba(148, 163, 184, 0.25);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  #stage {
+    position: relative; width: 100vw; height: 100vh; background: #000;
+    overflow: hidden; touch-action: none;
+  }
+  video, canvas {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    object-fit: cover;
+  }
+  #hud-top {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 10px 12px; gap: 8px;
+    background: linear-gradient(to bottom, rgba(15,23,42,0.9), transparent);
+    z-index: 10; pointer-events: none;
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(6px);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+
+  #guidance-banner {
+    position: absolute; top: 54px; left: 50%; transform: translateX(-50%);
+    padding: 8px 18px; border-radius: 12px;
+    background: var(--panel); border: 1px solid var(--border);
+    font-size: 18px; font-weight: 700; letter-spacing: 0.3px;
+    text-align: center; z-index: 10; pointer-events: none;
+    display: none; min-width: 220px;
+  }
+  #controls {
+    position: absolute; bottom: 0; left: 0; right: 0;
+    padding: 12px; background: var(--panel);
+    border-top: 1px solid var(--border);
+    backdrop-filter: blur(10px);
+    z-index: 10; display: flex; flex-direction: column; gap: 10px;
+  }
+  .row {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  label.field {
+    display: flex; align-items: center; gap: 5px;
+    font-size: 12px; color: var(--muted);
+  }
+  input[type="number"] {
+    width: 66px; padding: 6px 8px; border-radius: 8px;
+    border: 1px solid var(--border); background: #1e293b; color: var(--text);
+    font-size: 13px; font-weight: 600; text-align: center;
+  }
+  button {
+    flex: 1; min-width: 90px; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: #1e293b; color: var(--text);
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  button.primary { background: #0284c7; border-color: #38bdf8; }
+  button.active { background: #15803d; border-color: #4ade80; }
+  button.danger { background: #7f1d1d; border-color: #ef4444; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  #hint {
+    font-size: 12px; color: #cbd5e1; text-align: center; line-height: 1.3;
+  }
+  #flash {
+    position: absolute; inset: 0; background: rgba(34,197,94,0.35);
+    pointer-events: none; opacity: 0; transition: opacity 0.15s ease; z-index: 9;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="overlay"></canvas>
+  <div id="flash"></div>
+
+  <div id="hud-top">
+    <div class="badge" id="mode-badge">Mode: Setup</div>
+    <div class="badge" id="acc-badge">
+      <span class="dot" id="acc-dot"></span>
+      <span id="acc-text">Uncalibrated</span>
+    </div>
+  </div>
+
+  <div id="guidance-banner">Ready</div>
+
+  <div id="controls">
+    <div id="hint">Start camera, then tap 4 tape corners: TL → TR → BR → BL.</div>
+
+    <div class="row">
+      <label class="field">Tape W (mm) <input type="number" id="refW" value="500" min="50" step="10" /></label>
+      <label class="field">Tape H (mm) <input type="number" id="refH" value="500" min="50" step="10" /></label>
+      <label class="field">Tol (mm) <input type="number" id="tolMm" value="5" min="1" max="50" step="1" /></label>
+    </div>
+
+    <div class="row">
+      <button id="btnStart" class="primary">Start Camera</button>
+      <button id="btnCal" disabled>Calibrate (0/4)</button>
+      <button id="btnGuide" disabled>Guide Finger</button>
+    </div>
+
+    <div class="row">
+      <button id="btnSetTarget" disabled>Tap Target</button>
+      <button id="btnVoice">Voice: ON</button>
+      <button id="btnReset" class="danger">Reset</button>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import {
+  FilesetResolver,
+  HandLandmarker
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+/* -----------------------------------------------------------
+   State
+----------------------------------------------------------- */
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+const flash = document.getElementById("flash");
+
+const modeBadge = document.getElementById("mode-badge");
+const accDot = document.getElementById("acc-dot");
+const accText = document.getElementById("acc-text");
+const guidanceBanner = document.getElementById("guidance-banner");
+const hintEl = document.getElementById("hint");
+
+const btnStart = document.getElementById("btnStart");
+const btnCal = document.getElementById("btnCal");
+const btnGuide = document.getElementById("btnGuide");
+const btnSetTarget = document.getElementById("btnSetTarget");
+const btnVoice = document.getElementById("btnVoice");
+const btnReset = document.getElementById("btnReset");
+
+const refWInput = document.getElementById("refW");
+const refHInput = document.getElementById("refH");
+const tolInput = document.getElementById("tolMm");
+
+let stream = null;
+let handLandmarker = null;
+let lastVideoTime = -1;
+
+// Modes: "idle" | "calibrate" | "set_target" | "guide"
+let mode = "idle";
+let cornerPts = [];       // Image-space pixel coords [{x, y}] x 4 (TL, TR, BR, BL)
+let H_imgToWall = null;   // 3x3 homography: pixel -> wall mm
+let H_wallToImg = null;   // 3x3 inverse homography: wall mm -> pixel
+let targetWall = null;    // { x, y } in mm relative to TL tape corner
+let voiceEnabled = true;
+let lastSpeakTime = 0;
+let lastSpokenMsg = "";
+
+/* -----------------------------------------------------------
+   Linear Algebra: Pure-JS 3x3 Homography Solver (DLT)
+----------------------------------------------------------- */
+function solveLinearSystem(A, b) {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let i = 0; i < n; i++) {
+    let maxRow = i;
+    for (let k = i + 1; k < n; k++) {
+      if (Math.abs(M[k][i]) > Math.abs(M[maxRow][i])) maxRow = k;
+    }
+    [M[i], M[maxRow]] = [M[maxRow], M[i]];
+    const pivot = M[i][i];
+    if (Math.abs(pivot) < 1e-12) return null;
+    for (let j = i; j <= n; j++) M[i][j] /= pivot;
+    for (let k = 0; k < n; k++) {
+      if (k === i) continue;
+      const factor = M[k][i];
+      for (let j = i; j <= n; j++) M[k][j] -= factor * M[i][j];
+    }
+  }
+  return M.map(row => row[n]);
+}
+
+function computeHomography(srcPts, dstPts) {
+  // srcPts, dstPts: array of 4 {x, y}
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const sx = srcPts[i].x, sy = srcPts[i].y;
+    const dx = dstPts[i].x, dy = dstPts[i].y;
+    A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]);
+    b.push(dx);
+    A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]);
+    b.push(dy);
+  }
+  const h = solveLinearSystem(A, b);
+  if (!h) return null;
+  return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+}
+
+function applyH(H, p) {
+  const denom = H[6] * p.x + H[7] * p.y + H[8];
+  return {
+    x: (H[0] * p.x + H[1] * p.y + H[2]) / denom,
+    y: (H[3] * p.x + H[4] * p.y + H[5]) / denom
+  };
+}
+
+function updateCalibration() {
+  if (cornerPts.length !== 4) return;
+  const W = Number(refWInput.value) || 500;
+  const H = Number(refHInput.value) || 500;
+  const wallPts = [
+    { x: 0, y: 0 },
+    { x: W, y: 0 },
+    { x: W, y: H },
+    { x: 0, y: H }
+  ];
+  H_imgToWall = computeHomography(cornerPts, wallPts);
+  H_wallToImg = computeHomography(wallPts, cornerPts);
+
+  if (!H_imgToWall || !H_wallToImg) {
+    hintEl.textContent = "Invalid corners — try tapping TL, TR, BR, BL clockwise.";
+    return;
+  }
+
+  // Default target at center of tape rectangle if not set yet
+  if (!targetWall) targetWall = { x: W / 2, y: H / 2 };
+
+  // Estimate mm/pixel resolution at center of workspace
+  const pA = applyH(H_wallToImg, { x: W / 2, y: H / 2 });
+  const pB = applyH(H_wallToImg, { x: W / 2 + 10, y: H / 2 });
+  const pC = applyH(H_wallToImg, { x: W / 2, y: H / 2 + 10 });
+  const pxX = Math.hypot(pB.x - pA.x, pB.y - pA.y) / 10;
+  const pxY = Math.hypot(pC.x - pA.x, pC.y - pA.y) / 10;
+  const mmPerPx = 1 / Math.min(pxX, pxY);
+  const estErr = Math.max(1.5, mmPerPx * 2.2); // conservative hand-landmark jitter factor
+
+  accText.textContent = `${mmPerPx.toFixed(2)} mm/px • ±${estErr.toFixed(1)} mm`;
+  accDot.className = "dot " + (estErr <= 3.5 ? "ok" : estErr <= 6.5 ? "warn" : "bad");
+
+  btnSetTarget.disabled = false;
+  btnGuide.disabled = false;
+  setMode("guide");
+}
+
+/* -----------------------------------------------------------
+   Speech Feedback (Throttled)
+----------------------------------------------------------- */
+function speak(msg, force = false) {
+  if (!voiceEnabled || !("speechSynthesis" in window)) return;
+  const now = performance.now();
+  if (!force && msg === lastSpokenMsg && now - lastSpeakTime < 1400) return;
+  if (!force && now - lastSpeakTime < 1000) return;
+
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(msg);
+  u.rate = 1.1;
+  window.speechSynthesis.speak(u);
+  lastSpeakTime = now;
+  lastSpokenMsg = msg;
+}
+
+/* -----------------------------------------------------------
+   UI & Modes
+----------------------------------------------------------- */
+function setMode(newMode) {
+  mode = newMode;
+  btnCal.classList.toggle("active", mode === "calibrate");
+  btnSetTarget.classList.toggle("active", mode === "set_target");
+  btnGuide.classList.toggle("active", mode === "guide");
+
+  if (mode === "calibrate") {
+    modeBadge.textContent = "Mode: Calibrate";
+    guidanceBanner.style.display = "none";
+    hintEl.textContent = `Tap tape corner #${cornerPts.length + 1} (TL → TR → BR → BL).`;
+  } else if (mode === "set_target") {
+    modeBadge.textContent = "Mode: Set Target";
+    guidanceBanner.style.display = "none";
+    hintEl.textContent = "Tap anywhere on the wall view to move the nail target.";
+  } else if (mode === "guide") {
+    modeBadge.textContent = "Mode: Guide Finger";
+    guidanceBanner.style.display = "block";
+    guidanceBanner.textContent = "Touch wall near target";
+    hintEl.textContent = "Point your index finger at the wall to receive voice guidance.";
+  } else {
+    modeBadge.textContent = "Mode: Setup";
+    guidanceBanner.style.display = "none";
+  }
+}
+
+/* -----------------------------------------------------------
+   Canvas Coordinate Mapping (object-fit: cover compensation)
+----------------------------------------------------------- */
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
+
+function screenToCanvas(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  return { x: clientX - rect.left, y: clientY - rect.top };
+}
+
+function normVideoToCanvas(nx, ny) {
+  const vw = video.videoWidth || 1;
+  const vh = video.videoHeight || 1;
+  const cw = canvas.width;
+  const ch = canvas.height;
+  const scale = Math.max(cw / vw, ch / vh);
+  const drawW = vw * scale;
+  const drawH = vh * scale;
+  const offX = (cw - drawW) / 2;
+  const offY = (ch - drawH) / 2;
+  return { x: offX + nx * drawW, y: offY + ny * drawH };
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  const pt = screenToCanvas(e.clientX, e.clientY);
+  if (mode === "calibrate") {
+    if (cornerPts.length < 4) {
+      cornerPts.push(pt);
+      btnCal.textContent = `Calibrate (${cornerPts.length}/4)`;
+      if (cornerPts.length === 4) {
+        updateCalibration();
+      } else {
+        hintEl.textContent = `Tap tape corner #${cornerPts.length + 1} (TL → TR → BR → BL).`;
+      }
+    }
+  } else if (mode === "set_target" && H_imgToWall) {
+    targetWall = applyH(H_imgToWall, pt);
+    speak("Target moved", true);
+    setMode("guide");
+  }
+});
+
+/* -----------------------------------------------------------
+   Buttons
+----------------------------------------------------------- */
+btnStart.addEventListener("click", async () => {
+  try {
+    btnStart.disabled = true;
+    btnStart.textContent = "Loading…";
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+    handLandmarker = await HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+
+    btnStart.textContent = "Camera Active";
+    btnCal.disabled = false;
+    cornerPts = [];
+    btnCal.textContent = "Calibrate (0/4)";
+    setMode("calibrate");
+    requestAnimationFrame(renderLoop);
+  } catch (err) {
+    btnStart.disabled = false;
+    btnStart.textContent = "Start Camera";
+    hintEl.textContent = "Error: " + err.message;
+  }
+});
+
+btnCal.addEventListener("click", () => {
+  cornerPts = [];
+  H_imgToWall = null;
+  H_wallToImg = null;
+  btnCal.textContent = "Calibrate (0/4)";
+  btnGuide.disabled = true;
+  btnSetTarget.disabled = true;
+  accText.textContent = "Uncalibrated";
+  accDot.className = "dot";
+  setMode("calibrate");
+});
+
+btnSetTarget.addEventListener("click", () => setMode("set_target"));
+btnGuide.addEventListener("click", () => setMode("guide"));
+
+btnVoice.addEventListener("click", () => {
+  voiceEnabled = !voiceEnabled;
+  btnVoice.textContent = `Voice: ${voiceEnabled ? "ON" : "OFF"}`;
+  if (!voiceEnabled && "speechSynthesis" in window) window.speechSynthesis.cancel();
+});
+
+btnReset.addEventListener("click", () => {
+  cornerPts = [];
+  H_imgToWall = null;
+  H_wallToImg = null;
+  targetWall = null;
+  btnCal.textContent = "Calibrate (0/4)";
+  btnGuide.disabled = true;
+  btnSetTarget.disabled = true;
+  accText.textContent = "Uncalibrated";
+  accDot.className = "dot";
+  setMode("calibrate");
+});
+
+/* -----------------------------------------------------------
+   Main Render & Tracking Loop
+----------------------------------------------------------- */
+function renderLoop() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Draw calibrated tape boundary
+  if (cornerPts.length > 0) {
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    cornerPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    if (cornerPts.length === 4) ctx.closePath();
+    ctx.stroke();
+
+    const labels = ["TL", "TR", "BR", "BL"];
+    cornerPts.forEach((p, idx) => {
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(labels[idx], p.x + 10, p.y - 8);
+    });
+  }
+
+  // Draw target nail crosshair
+  if (targetWall && H_wallToImg) {
+    const tImg = applyH(H_wallToImg, targetWall);
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(tImg.x, tImg.y, 16, 0, Math.PI * 2);
+    ctx.moveTo(tImg.x - 24, tImg.y); ctx.lineTo(tImg.x + 24, tImg.y);
+    ctx.moveTo(tImg.x, tImg.y - 24); ctx.lineTo(tImg.x, tImg.y + 24);
+    ctx.stroke();
+
+    ctx.fillStyle = "#fde047";
+    ctx.font = "bold 12px sans-serif";
+    ctx.fillText(`(${Math.round(targetWall.x)}, ${Math.round(targetWall.y)}) mm`, tImg.x + 18, tImg.y - 18);
+  }
+
+  // Hand landmark tracking in guide mode
+  if (mode === "guide" && handLandmarker && video.readyState >= 2 && H_imgToWall && targetWall) {
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      const results = handLandmarker.detectForVideo(video, performance.now());
+
+      if (results.landmarks && results.landmarks.length > 0) {
+        const tipNorm = results.landmarks[0][8]; // Index fingertip
+        const tipCanvas = normVideoToCanvas(tipNorm.x, tipNorm.y);
+        const tipWall = applyH(H_imgToWall, tipCanvas);
+
+        const dx = targetWall.x - tipWall.x; // + means target is to the RIGHT
+        const dy = targetWall.y - tipWall.y; // + means target is DOWN
+        const tol = Number(tolInput.value) || 5;
+
+        // Draw fingertip marker
+        ctx.fillStyle = "#22c55e";
+        ctx.beginPath(); ctx.arc(tipCanvas.x, tipCanvas.y, 9, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.stroke();
+
+        // Guidance logic
+        const absX = Math.abs(dx), absY = Math.abs(dy);
+        if (absX <= tol && absY <= tol) {
+          guidanceBanner.textContent = "STOP — RIGHT THERE!";
+          guidanceBanner.style.color = "#4ade80";
+          flash.style.opacity = "1";
+          speak("Stop, right there");
+        } else {
+          flash.style.opacity = "0";
+          guidanceBanner.style.color = "#f8fafc";
+          const cues = [];
+          if (absX > tol) cues.push(dx > 0 ? "Right" : "Left");
+          if (absY > tol) cues.push(dy > 0 ? "Down" : "Up");
+          const msg = cues.join(" & ");
+          guidanceBanner.textContent = `${msg}  (${Math.round(absX)}mm X, ${Math.round(absY)}mm Y)`;
+          speak(cues[0]); // Speak dominant axis cleanly
+        }
+      } else {
+        flash.style.opacity = "0";
+        guidanceBanner.textContent = "Point at wall…";
+        guidanceBanner.style.color = "#94a3b8";
+      }
+    }
+  }
+
+  requestAnimationFrame(renderLoop);
+}
+</script>
+</body>
+</html>
