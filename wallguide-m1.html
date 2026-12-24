@@ -65,7 +65,7 @@
     background: var(--panel);
     border-top: 1px solid var(--border);
     backdrop-filter: blur(10px);
-    z-index: 10; display: flex; flex-direction: column; gap: 10px;
+    z-index: 20; display: flex; flex-direction: column; gap: 10px;
   }
   .row {
     display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
@@ -84,6 +84,7 @@
     border: 1px solid var(--border); background: #1e293b; color: var(--text);
     font-size: 13px; font-weight: 600; cursor: pointer;
   }
+  button:active { transform: scale(0.97); opacity: 0.85; }
   button.primary { background: #0284c7; border-color: #38bdf8; }
   button.active { background: #15803d; border-color: #4ade80; }
   button.danger { background: #7f1d1d; border-color: #ef4444; }
@@ -136,11 +137,11 @@
   </div>
 </div>
 
-<script type="module">
-import {
-  FilesetResolver,
-  HandLandmarker
-} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+<script>
+window.addEventListener("error", (e) => {
+  const hint = document.getElementById("hint");
+  if (hint) hint.textContent = "JS Error: " + e.message;
+});
 
 /* -----------------------------------------------------------
    State
@@ -173,10 +174,10 @@ let lastVideoTime = -1;
 
 // Modes: "idle" | "calibrate" | "set_target" | "guide"
 let mode = "idle";
-let cornerPts = [];       // Image-space pixel coords [{x, y}] x 4 (TL, TR, BR, BL)
-let H_imgToWall = null;   // 3x3 homography: pixel -> wall mm
-let H_wallToImg = null;   // 3x3 inverse homography: wall mm -> pixel
-let targetWall = null;    // { x, y } in mm relative to TL tape corner
+let cornerPts = [];
+let H_imgToWall = null;
+let H_wallToImg = null;
+let targetWall = null;
 let voiceEnabled = true;
 let lastSpeakTime = 0;
 let lastSpokenMsg = "";
@@ -271,110 +272,4 @@ function updateCalibration() {
 function speak(msg, force = false) {
   if (!voiceEnabled || !("speechSynthesis" in window)) return;
   const now = performance.now();
-  if (!force && msg === lastSpokenMsg && now - lastSpeakTime < 1400) return;
-  if (!force && now - lastSpeakTime < 1000) return;
-
-  window.speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(msg);
-  u.rate = 1.1;
-  window.speechSynthesis.speak(u);
-  lastSpeakTime = now;
-  lastSpokenMsg = msg;
-}
-
-/* -----------------------------------------------------------
-   UI & Modes
------------------------------------------------------------ */
-function setMode(newMode) {
-  mode = newMode;
-  btnCal.classList.toggle("active", mode === "calibrate");
-  btnSetTarget.classList.toggle("active", mode === "set_target");
-  btnGuide.classList.toggle("active", mode === "guide");
-
-  if (mode === "calibrate") {
-    modeBadge.textContent = "Mode: Calibrate";
-    guidanceBanner.style.display = "none";
-    hintEl.textContent = `Tap tape corner #${cornerPts.length + 1} (TL → TR → BR → BL).`;
-  } else if (mode === "set_target") {
-    modeBadge.textContent = "Mode: Set Target";
-    guidanceBanner.style.display = "none";
-    hintEl.textContent = "Tap anywhere on the wall view to move the nail target.";
-  } else if (mode === "guide") {
-    modeBadge.textContent = "Mode: Guide Finger";
-    guidanceBanner.style.display = "block";
-    guidanceBanner.textContent = "Touch wall near target";
-    hintEl.textContent = "Point your index finger at the wall to receive voice guidance.";
-  } else {
-    modeBadge.textContent = "Mode: Setup";
-    guidanceBanner.style.display = "none";
-  }
-}
-
-/* -----------------------------------------------------------
-   Canvas Coordinate Mapping (object-fit: cover compensation)
------------------------------------------------------------ */
-function resizeCanvas() {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
-}
-window.addEventListener("resize", resizeCanvas);
-resizeCanvas();
-
-function screenToCanvas(clientX, clientY) {
-  const rect = canvas.getBoundingClientRect();
-  return { x: clientX - rect.left, y: clientY - rect.top };
-}
-
-function normVideoToCanvas(nx, ny) {
-  const vw = video.videoWidth || 1;
-  const vh = video.videoHeight || 1;
-  const cw = canvas.width;
-  const ch = canvas.height;
-  const scale = Math.max(cw / vw, ch / vh);
-  const drawW = vw * scale;
-  const drawH = vh * scale;
-  const offX = (cw - drawW) / 2;
-  const offY = (ch - drawH) / 2;
-  return { x: offX + nx * drawW, y: offY + ny * drawH };
-}
-
-canvas.addEventListener("pointerdown", (e) => {
-  const pt = screenToCanvas(e.clientX, e.clientY);
-  if (mode === "calibrate") {
-    if (cornerPts.length < 4) {
-      cornerPts.push(pt);
-      btnCal.textContent = `Calibrate (${cornerPts.length}/4)`;
-      if (cornerPts.length === 4) {
-        updateCalibration();
-      } else {
-        hintEl.textContent = `Tap tape corner #${cornerPts.length + 1} (TL → TR → BR → BL).`;
-      }
-    }
-  } else if (mode === "set_target" && H_imgToWall) {
-    targetWall = applyH(H_imgToWall, pt);
-    speak("Target moved", true);
-    setMode("guide");
-  }
-});
-
-/* -----------------------------------------------------------
-   Buttons
------------------------------------------------------------ */
-btnStart.addEventListener("click", async () => {
-  try {
-    btnStart.disabled = true;
-    btnStart.textContent = "Loading…";
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 } },
-      audio: false
-    });
-    video.srcObject = stream;
-    await video.play();
-
-    const vision = await FilesetResolver.forVisionTasks(
-      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-    );
-    handLandmarker = await HandLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath:
-          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+  if (!force
